@@ -48,6 +48,7 @@ def from_pretrained(model_path: str, local_dir: Optional[str] = None, load_weigh
     """
     import os
     import json
+    import inspect
     import torch
     from huggingface_hub import hf_hub_download
 
@@ -108,8 +109,17 @@ def from_pretrained(model_path: str, local_dir: Optional[str] = None, load_weigh
     # Load and instantiate
     with open(config_file, 'r') as f:
         config = json.load(f)
-    
-    model = __getattr__(config['name'])(**config['args'], **kwargs)
+
+    model_cls = __getattr__(config['name'])
+    init_params = inspect.signature(model_cls.__init__).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in init_params.values())
+    merged_args = {**config['args'], **kwargs}
+    if 'use_fp8' in merged_args and 'use_fp8' not in init_params:
+        merged_args.pop('use_fp8')
+    if not accepts_var_kw:
+        merged_args = {k: v for k, v in merged_args.items() if k in init_params}
+
+    model = model_cls(**merged_args)
     
     if load_weights:
         if model_file.endswith(".safetensors"):

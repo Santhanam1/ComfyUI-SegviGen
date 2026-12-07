@@ -496,18 +496,36 @@ def process_glb_to_vxz(glb_path, vxz_path, shape_glb_path=None):
 
 
 def vxz_to_latent_slat(shape_encoder, shape_decoder, tex_encoder, vxz_path):
-    device = next(shape_encoder.parameters()).device
-    coords, data = o_voxel.io.read(vxz_path)
-    coords = torch.cat([torch.zeros(coords.shape[0], 1, dtype=torch.int32), coords], dim=1).to(device)
-    vertices = (data['dual_vertices'].to(device) / 255)
-    intersected = torch.cat([data['intersected'] % 2, data['intersected'] // 2 % 2, data['intersected'] // 4 % 2], dim=-1).bool().to(device)
+    import gc
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    coords_cpu, data = o_voxel.io.read(vxz_path)
+    coords_cpu = torch.cat([torch.zeros(coords_cpu.shape[0], 1, dtype=torch.int32), coords_cpu], dim=1)
+
+    # 1. Shape Encoder
+    shape_encoder.to(device)
+    coords = coords_cpu.to(device)
+    vertices = data['dual_vertices'].to(device) / 255
+    intersected = torch.cat(
+        [data['intersected'] % 2, data['intersected'] // 2 % 2, data['intersected'] // 4 % 2],
+        dim=-1
+    ).bool().to(device)
     vertices_sparse = sp.SparseTensor(vertices, coords)
     intersected_sparse = sp.SparseTensor(intersected.float(), coords)
     with torch.no_grad():
         shape_slat = shape_encoder(vertices_sparse, intersected_sparse)
-        shape_slat = sp.SparseTensor(shape_slat.feats.to(device), shape_slat.coords.to(device))
+    shape_slat_cpu = sp.SparseTensor(shape_slat.feats.cpu(), shape_slat.coords.cpu())
+    del vertices, intersected, vertices_sparse, intersected_sparse, coords, shape_slat
+    shape_encoder.cpu()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 2. Shape Decoder
+    shape_decoder.to(device)
+    shape_slat_gpu = sp.SparseTensor(shape_slat_cpu.feats.to(device), shape_slat_cpu.coords.to(device))
+    with torch.no_grad():
         shape_decoder.set_resolution(512)
-        meshes, subs = shape_decoder(shape_slat, return_subs=True)
+        meshes, subs = shape_decoder(shape_slat_gpu, return_subs=True)
         try:
             for i, m in enumerate(meshes):
                 v_min = m.vertices.min(dim=0).values.tolist()
@@ -515,16 +533,29 @@ def vxz_to_latent_slat(shape_encoder, shape_decoder, tex_encoder, vxz_path):
                 print(f"[Log - Decoder Output] Component {i} bounds: {v_min} to {v_max}")
         except Exception:
             pass
+    subs = [s.cpu() if hasattr(s, "cpu") else s for s in subs]
+    del shape_slat_gpu
+    shape_decoder.cpu()
+    gc.collect()
+    torch.cuda.empty_cache()
 
-    base_color = (data['base_color'] / 255)
-    metallic = (data['metallic'] / 255)
-    roughness = (data['roughness'] / 255)
-    alpha = (data['alpha'] / 255)
+    # 3. Texture Encoder
+    tex_encoder.to(device)
+    coords = coords_cpu.to(device)
+    base_color = data['base_color'] / 255
+    metallic = data['metallic'] / 255
+    roughness = data['roughness'] / 255
+    alpha = data['alpha'] / 255
     attr = torch.cat([base_color, metallic, roughness, alpha], dim=-1).float().to(device) * 2 - 1
     with torch.no_grad():
         tex_slat = tex_encoder(sp.SparseTensor(attr, coords))
-    return shape_slat, meshes, subs, tex_slat
+    tex_slat_cpu = sp.SparseTensor(tex_slat.feats.cpu(), tex_slat.coords.cpu())
+    del attr, coords, tex_slat
+    tex_encoder.cpu()
+    gc.collect()
+    torch.cuda.empty_cache()
 
+    return shape_slat_cpu, meshes, subs, tex_slat_cpu
 
 def preprocess_image(rembg_model, input):
     if input.mode != "RGB":
@@ -1202,9 +1233,6 @@ def inference_with_loaded_models(ckpt_path, item):
 
     # 3. VXZ to Latent SLat (Encoders + Shape Decoder)
     shape_enc, tex_enc, shape_dec = PIPE.get_encoders_decoder()
-    shape_enc.cuda()
-    tex_enc.cuda()
-    shape_dec.cuda()
     
     shape_slat, meshes, subs, tex_slat = vxz_to_latent_slat(
         shape_enc,
@@ -1243,7 +1271,7 @@ def inference_with_loaded_models(ckpt_path, item):
     tex_decoder.cuda()
     output_tex_slat_gpu = sp.SparseTensor(output_tex_slat_cpu.feats.cuda(), output_tex_slat_cpu.coords.cuda())
     with torch.no_grad():
-        subs_gpu = [s.cuda() if isinstance(s, torch.Tensor) else s for s in subs]
+        subs_gpu = [s.cuda() if hasattr(s, "cuda") else s for s in subs]
         tex_voxels = tex_decoder(output_tex_slat_gpu, guide_subs=subs_gpu) * 0.5 + 0.5
         # Move result to CPU immediately
         tex_voxels = [v.cpu() for v in tex_voxels]

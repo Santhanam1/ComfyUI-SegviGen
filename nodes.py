@@ -332,9 +332,7 @@ class SegviGenLatentEncoder:
     def encode(self, vxz_data):
         inf.PIPE.load_all_models()
         shape_enc, tex_enc, shape_dec = inf.PIPE.get_encoders_decoder()
-        shape_enc.cuda()
-        tex_enc.cuda()
-        shape_dec.cuda()
+        
         
         shape_slat, meshes, subs, tex_slat = inf.vxz_to_latent_slat(
             shape_enc, shape_dec, tex_enc, vxz_data["vxz_path"]
@@ -351,12 +349,17 @@ class SegviGenLatentEncoder:
         )
 
 # SegviGen Image Conditioner
+# SegviGen Image Conditioner
 class SegviGenImageConditioner:
     @classmethod
     def INPUT_TYPES(s):
         return {
             "required": {
                 "image": ("IMAGE",),
+            },
+            "optional": {
+                "mask": ("MASK",),
+                "invert_mask": ("BOOLEAN", {"default": True}),
             }
         }
 
@@ -364,24 +367,73 @@ class SegviGenImageConditioner:
     FUNCTION = "condition"
     CATEGORY = "SegviGen"
 
-    def condition(self, image):
-        # ComfyUI [B, H, W, C] -> PIL
-        img_np = (image[0].cpu().numpy() * 255).astype(np.uint8)
-        pil_img = Image.fromarray(img_np)
-        
+    def condition(self, image, mask=None, invert_mask=True):
+        # ComfyUI [B, H, W, C] -> numpy uint8
+        img_np = np.clip(image[0].cpu().numpy() * 255.0, 0, 255).astype(np.uint8)
+        rgb_np = img_np[:, :, :3]
+        pil_img = Image.fromarray(rgb_np, mode="RGB")
+
         inf.PIPE.load_all_models()
-        rembg_model = inf.PIPE.get_rembg()
-        rembg_model.cuda()
-        pil_img = inf.preprocess_image(rembg_model, pil_img)
-        inf.PIPE.unload('rembg_model')
-        
+
+        if mask is not None or img_np.shape[2] == 4:
+            # Skip RMBG-2.0 and use the provided mask (or RGBA alpha channel)
+            if mask is not None:
+                m = mask[0] if mask.ndim == 3 else mask
+                m_np = m.cpu().numpy().astype(np.float32)
+                if invert_mask:
+                    # ComfyUI LoadImage MASK is inverted (1 = transparent, 0 = opaque)
+                    m_np = 1.0 - m_np
+                alpha_u8 = np.clip(m_np * 255.0, 0, 255).astype(np.uint8)
+                alpha_pil = Image.fromarray(alpha_u8, mode="L")
+                if alpha_pil.size != pil_img.size:
+                    alpha_pil = alpha_pil.resize(pil_img.size, Image.Resampling.BILINEAR)
+            else:
+                alpha_pil = Image.fromarray(img_np[:, :, 3], mode="L")
+
+            # Resize max side to 1024 (matching preprocess_image)
+            max_size = max(pil_img.size)
+            if max_size > 1024:
+                scale = 1024 / max_size
+                new_size = (int(pil_img.width * scale), int(pil_img.height * scale))
+                pil_img = pil_img.resize(new_size, Image.Resampling.LANCZOS)
+                alpha_pil = alpha_pil.resize(new_size, Image.Resampling.LANCZOS)
+
+            rgba = pil_img.convert("RGBA")
+            rgba.putalpha(alpha_pil)
+
+            alpha_arr = np.array(alpha_pil)
+            bbox = np.argwhere(alpha_arr > 0.8 * 255)
+            if len(bbox) == 0:
+                bbox = np.argwhere(alpha_arr > 0)
+
+            if len(bbox) > 0:
+                y_min, y_max = np.min(bbox[:, 0]), np.max(bbox[:, 0])
+                x_min, x_max = np.min(bbox[:, 1]), np.max(bbox[:, 1])
+                cx = (x_min + x_max) / 2
+                cy = (y_min + y_max) / 2
+                size = max(x_max - x_min, y_max - y_min)
+                rgba = rgba.crop((
+                    int(cx - size // 2),
+                    int(cy - size // 2),
+                    int(cx + size // 2),
+                    int(cy + size // 2),
+                ))
+
+            out_np = np.array(rgba).astype(np.float32) / 255.0
+            out_np = out_np[:, :, :3] * out_np[:, :, 3:4]
+            pil_img = Image.fromarray(np.clip(out_np * 255.0, 0, 255).astype(np.uint8), mode="RGB")
+        else:
+            rembg_model = inf.PIPE.get_rembg()
+            rembg_model.cuda()
+            pil_img = inf.preprocess_image(rembg_model, pil_img)
+            inf.PIPE.unload('rembg_model')
+
         cond_model = inf.PIPE.get_cond_model()
         cond_model.cuda()
         cond = inf.get_cond(cond_model, [pil_img])
-        # Offload to CPU
         cond = {k: v.cpu() for k, v in cond.items()}
         inf.PIPE.unload('image_cond_model')
-        
+
         return (cond,)
 
 # SegviGen Sampler
@@ -447,7 +499,7 @@ class SegviGenTextureDecoder:
         tex_decoder.cuda()
         
         latent_slat_sp = sp.SparseTensor(latent_slat["feats"].cuda(), latent_slat["coords"].cuda())
-        subs_gpu = [s.cuda() if isinstance(s, torch.Tensor) else s for s in subs]
+        subs_gpu = [s.cuda() if hasattr(s, "cuda") else s for s in subs]
         
         with torch.no_grad():
             tex_voxels = tex_decoder(latent_slat_sp, guide_subs=subs_gpu) * 0.5 + 0.5
